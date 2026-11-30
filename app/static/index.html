@@ -65,17 +65,16 @@
     <div class="row">
       <input id="recId" placeholder="rec_id（可空自动生成）">
       <button onclick="beginWrite()">① 写音频块（暂停，不写索引）</button>
-      <button class="ghost" onclick="finishWrite()">② 补写定位索引</button>
+      <button class="ghost" onclick="finishWrite()">② 用当前凭证补写索引</button>
     </div>
-    <p class="muted">当前待补索引（pending）：</p>
+    <p class="muted">当前待补索引（每条录音一个补写凭证 token）：</p>
     <div id="pending"><pre>-</pre></div>
   </section>
 
   <section class="card">
     <h2>快照 / 复制</h2>
     <div class="row">
-      <button onclick="createSnap(false)">拍快照（等待已开写录音完成两卷）</button>
-      <button class="danger" onclick="createSnap(true)">拍快照并模拟第二卷复制失败</button>
+      <button onclick="createSnap()">拍快照（等待找回/已开写录音补齐索引）</button>
     </div>
     <p class="muted" id="current">当前下载包：加载中…</p>
     <p><a class="dl" href="/download" target="_blank">⬇ 下载当前完整快照 tar.gz</a></p>
@@ -115,25 +114,28 @@ async function beginWrite() {
   try {
     const rec_id = $("recId").value.trim();
     const d = await api("/api/recordings/begin", {method:"POST", body:JSON.stringify({rec_id})});
-    toast(`音频已写入，rec_id=${d.record.rec_id}，索引待补`);
+    toast(`音频已写入，rec_id=${d.record.rec_id}，补写凭证 ${d.token.slice(0,8)}…`);
     $("recId").value = d.record.rec_id;
     refresh();
   } catch(e) { toast("失败: " + e.message); }
 }
-async function finishWrite() {
+async function finishWrite(token) {
   try {
-    const rec_id = $("recId").value.trim();
-    if (!rec_id) throw new Error("请先填写或生成 rec_id");
-    const d = await api("/api/recordings/finish", {method:"POST", body:JSON.stringify({rec_id})});
-    toast(`索引已补写，当前共 ${d.index_count} 条记录`);
+    if (!token) {
+      token = $("recId").dataset.token || "";
+      if (!token) throw new Error("请先在待补清单里选一条录音（或先开写）");
+    }
+    const d = await api("/api/recordings/finish", {method:"POST", body:JSON.stringify({token})});
+    toast(d.duplicate
+      ? `索引此前已落盘，返回原记录（不会重复追加）`
+      : `索引已补写，当前共 ${d.index_count} 条记录`);
     refresh();
   } catch(e) { toast("失败: " + e.message); }
 }
-async function createSnap(fail) {
+async function createSnap() {
   try {
-    const d = await api("/api/snapshots" + (fail ? "?fail_second_volume=1" : ""),
-                        {method:"POST"});
-    toast("快照作业已创建: " + d.id + (fail ? "（第二卷将失败）" : ""));
+    const d = await api("/api/snapshots", {method:"POST"});
+    toast("快照作业已创建: " + d.id);
     refresh();
   } catch(e) { toast("失败: " + e.message); }
 }
@@ -150,8 +152,14 @@ index.vol : ${fmt(v.index_size)} 字节 = ${v.index_count} 条 × ${v.index_reco
 恢复点    : index 前 ${rp.index_records} 条 / audio 前 ${fmt(rp.audio_cut_bytes)} 字节
 音频尾部未建索引: ${fmt(rp.audio_total_bytes - rp.audio_cut_bytes)} 字节（只进后续快照）</pre>`;
 
-  $("pending").innerHTML = s.pending.length
-    ? "<pre>" + s.pending.join("\n") + "</pre>" : "<pre>-</pre>";
+  $("pending").innerHTML = (s.pending_entries || []).length
+    ? "<table><tr><th>rec_id</th><th>偏移</th><th>补写凭证</th><th>操作</th></tr>" +
+      s.pending_entries.map(e => `<tr><td>${e.rec_id}${e.recovered?' <span class="muted">(重启找回)</span>':''}</td>
+        <td>${fmt(e.offset)}</td>
+        <td><code>${e.token.slice(0,12)}…</code></td>
+        <td><button onclick="finishWrite('${e.token}')">补写索引</button></td></tr>`).join("") +
+      "</table>"
+    : "<pre>-</pre>";
 
   const c = s.current;
   $("current").innerHTML = c

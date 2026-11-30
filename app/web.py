@@ -24,7 +24,7 @@ import zlib
 from flask import Flask, jsonify, request, send_file, send_from_directory
 
 from .snapshot import SnapshotManager
-from .storage import INDEX_RECORD_SIZE, VolumeStorage
+from .storage import AmbiguousFinishError, INDEX_RECORD_SIZE, VolumeStorage
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 SNAP_DIR = os.path.join(DATA_DIR, "snapshots")
@@ -88,6 +88,8 @@ def api_state():
             },
             "recovery_point": rp,
             "pending": storage.pending_ids(),
+            "pending_entries": storage.pending_entries(),
+            "pending_tokens": storage.pending_tokens(),
             "jobs": manager.list_jobs(),
             "current": manager.current_snapshot(),
         }
@@ -104,15 +106,20 @@ def api_begin():
     duration_ms = int(body.get("duration_ms", 400))
     payload = make_sample_wav(rec_id, duration_ms)
     try:
-        rec = storage.begin_write(rec_id, payload)
+        token, rec = storage.begin_write(rec_id, payload)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(
         {
             "stage": "audio_written_index_pending",
+            "token": token,
             "record": rec.to_dict(),
             "pending": storage.pending_ids(),
-            "hint": "音频已落 audio.vol，索引尚未写入；可稍后调用 /finish",
+            "pending_entries": storage.pending_entries(),
+            "hint": (
+                "音频已落 audio.vol，索引尚未写入；补写请用 token"
+                "（每次开写各有独立凭证，同号录音互不影响）"
+            ),
         }
     )
 
@@ -120,17 +127,26 @@ def api_begin():
 @app.post("/api/recordings/finish")
 def api_finish():
     body = request.get_json(silent=True) or {}
+    token = body.get("token")
     rec_id = body.get("rec_id")
-    if not rec_id:
-        return jsonify({"error": "缺少 rec_id"}), 400
+    if not token and not rec_id:
+        return jsonify({"error": "缺少补写凭证 token 或 rec_id"}), 400
     try:
-        rec = storage.finish_write(rec_id)
+        token, rec, duplicate = storage.finish_write(token=token, rec_id=rec_id)
+    except AmbiguousFinishError as exc:
+        return jsonify({"error": str(exc)}), 409
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
     return jsonify(
         {
             "stage": "complete",
+            "token": token,
             "record": rec.to_dict(),
+            "duplicate": duplicate,
             "index_count": storage.index_count(),
         }
     )

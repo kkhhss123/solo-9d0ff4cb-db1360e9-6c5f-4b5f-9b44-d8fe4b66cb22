@@ -7,6 +7,7 @@
   3. 暂停/恢复复制，暂停期间新录音照常完成
   4. 模拟第二卷复制失败：失败作业不替换下载包，上一份完整快照仍可下载
   5. 下载包内 index.vol 的每条索引都能定位同包 audio.vol 的对应字节（CRC 校验）
+  6. 补写凭证：每次开写独立 token；同 token 丢回执后重试返回原记录、只追加一次
 
 用法：python3 -I tests/smoke_test.py [base_url]
 """
@@ -122,11 +123,11 @@ def verify_bundle(tar_bytes: bytes, expect_records: int, tag: str) -> dict:
             all_ok = False
     check(all_ok, f"[{tag}] 每条索引都能在同包音频定位且 CRC32 匹配")
 
-    # 恢复点音频截断点 = 最后一条索引结尾，尾部未建索引数据不得入包
+    # 恢复点音频截断点 = 入包索引覆盖到的最大结尾，尾部未建索引数据不得入包
     if records:
-        cut = records[-1]["offset"] + records[-1]["length"]
+        cut = max(r["offset"] + r["length"] for r in records)
         check(cut == len(audio),
-              f"[{tag}] 音频恰截到最后索引位置（无未建索引尾巴）",
+              f"[{tag}] 音频恰截到索引覆盖位置（无未建索引尾巴）",
               f"cut={cut} size={len(audio)}")
         # 抽第一条录音验证是合法 WAV
         first = records[0]
@@ -166,6 +167,7 @@ def main() -> int:
     a_id, b_id, c_id = rid("A"), rid("B"), rid("C")
     st, b1 = call("POST", "/api/recordings/begin", {"rec_id": a_id})
     must_ok(st, "A begin")
+    check(bool(b1.get("token")), "A begin 返回独立的补写凭证 token")
     check(a_id in state()["pending"], "A 音频已写、索引处于 pending（暂停态）")
     st, snap1 = call("POST", "/api/snapshots")
     must_ok(st, "创建快照1", accepted=(200, 202))
@@ -187,13 +189,22 @@ def main() -> int:
     time.sleep(0.3)
     _, job1b = call("GET", f"/api/snapshots/{snap1['id']}")
     check(job1b["status"] == "waiting", "A 未补索引前快照一直等待")
-    st, _ = call("POST", "/api/recordings/finish", {"rec_id": a_id})
+    st, fin1 = call("POST", "/api/recordings/finish", {"token": b1["token"]})
     must_ok(st, "A finish")
+    check(fin1.get("duplicate") is False, "A finish 为首次追加")
+    # 丢回执后重试：同一 token 再提交，返回原索引记录，不追加第二条
+    st, fin1b = call("POST", "/api/recordings/finish", {"token": b1["token"]})
+    must_ok(st, "A finish 重试")
+    check(fin1b.get("duplicate") is True
+          and fin1b["record"] == fin1["record"],
+          "A 同 token 重试返回原索引记录且只追加一次")
+    check(fin1b["index_count"] == fin1["index_count"], "A 重试后索引条数不变")
+
     job1done = wait_job(snap1["id"], "done")
     check(job1done["recovery_point"]["index_records"] == base_records + 1,
           "恢复点只含 A，不含等待期间开写的 B（新录音只进后续快照）")
     # B 补完
-    st, _ = call("POST", "/api/recordings/finish", {"rec_id": b_id})
+    st, _ = call("POST", "/api/recordings/finish", {"token": b2["token"]})
     must_ok(st, "B finish")
 
     # 下载并校验第一份包
@@ -226,11 +237,23 @@ def main() -> int:
     check(jp["paused"] is True, "查询状态显示 paused")
     frozen_audio = jp["audio_copied"]
     # 暂停期间完整写入 C（音频+索引）
-    st, _ = call("POST", "/api/recordings/begin", {"rec_id": c_id})
+    st, c_begin = call("POST", "/api/recordings/begin", {"rec_id": c_id})
     must_ok(st, "C begin（暂停期间）")
-    st, _ = call("POST", "/api/recordings/finish", {"rec_id": c_id})
+    st, _ = call("POST", "/api/recordings/finish", {"token": c_begin["token"]})
     must_ok(st, "C finish（暂停期间）")
     check(c_id not in state()["pending"], "暂停期间 C 两卷照常写完")
+    # D 与 A 同号：验证同号新录音有独立凭证、旧凭证不失效、各自追加一条
+    d_id = a_id
+    st, d_begin = call("POST", "/api/recordings/begin", {"rec_id": d_id})
+    must_ok(st, "同号 D begin（暂停期间）")
+    check(d_begin["token"] != b1["token"], "同号新录音得到不同的补写凭证")
+    st, back = call("POST", "/api/recordings/finish", {"token": b1["token"]})
+    check(back["record"]["offset"] == fin1["record"]["offset"],
+          "同号新录音开写后，旧凭证仍指向原录音")
+    st, _ = call("POST", "/api/recordings/finish", {"token": d_begin["token"]})
+    must_ok(st, "同号 D finish（暂停期间）")
+    check(d_begin["record"]["offset"] != fin1["record"]["offset"],
+          "同号 D 与 A 是两条不同偏移的记录")
     time.sleep(0.4)
     _, jp2 = call("GET", f"/api/snapshots/{snap2['id']}")
     check(jp2["audio_copied"] == frozen_audio, "暂停期间复制进度不前进")
@@ -239,7 +262,7 @@ def main() -> int:
     check(rst in (200, 409), "恢复请求被接受（200 或完成竞态 409）", f"HTTP {rst}")
     job2 = wait_job(snap2["id"], "done")
     check(job2["recovery_point"]["index_records"] == base_records + 2,
-          "快照2 恢复点含 A+B 不含 C（C 只进后续快照）")
+          "快照2 恢复点含 A+B 不含暂停期间写的 C/D（只进后续快照）")
 
     # ---------- 场景 3：第二卷复制失败，上一份完整快照仍可下载 ----------
     print("-- 场景3：注入第二卷复制失败，发布点保持上一份完整快照")
@@ -259,16 +282,15 @@ def main() -> int:
     check(len(tar_after_fail) > 0,
           "失败后 /download 仍返回完整快照（可正常下载）")
     verify_bundle(tar_after_fail, base_records + 2, "失败后仍可下载的包")
-
     # ---------- 场景 4：失败后下一次成功快照恢复发布，并纳入 C ----------
     print("-- 场景4：故障排除后新快照成功，C 进入新包")
     _, snap4 = call("POST", "/api/snapshots")
     job4 = wait_job(snap4["id"], "done")
-    check(job4["recovery_point"]["index_records"] == base_records + 3,
-          "快照4 恢复点含 A+B+C")
+    check(job4["recovery_point"]["index_records"] == base_records + 4,
+          "快照4 恢复点含 A+A2+B+C+D")
     with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
         tar4 = r.read()
-    info4 = verify_bundle(tar4, base_records + 3, "快照4")
+    info4 = verify_bundle(tar4, base_records + 4, "快照4")
     rec_ids_4 = {r["rec_id"] for r in info4["records"]}
     check({a_id, b_id, c_id} <= rec_ids_4, "快照4 含 A/B/C")
 

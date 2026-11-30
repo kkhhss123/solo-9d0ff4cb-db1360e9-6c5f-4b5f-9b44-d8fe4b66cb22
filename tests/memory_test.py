@@ -34,7 +34,7 @@ def build_volume(data_dir: str, records: int, payload_size: int) -> VolumeStorag
         payload = (pad * (payload_size // len(pad) + 1))[:payload_size]
         rid = f"mem-{i:05d}"
         storage.begin_write(rid, payload)
-        storage.finish_write(rid)
+        storage.finish_write(rec_id=rid)
     return storage
 
 

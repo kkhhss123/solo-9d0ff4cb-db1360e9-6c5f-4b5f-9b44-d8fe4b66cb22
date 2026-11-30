@@ -64,6 +64,7 @@ class SnapshotJob:
         self.error: Optional[str] = None
         self.path: Optional[str] = None
         self.waited_for: list[str] = []
+        self.waited_records: list[dict] = []
 
     def to_dict(self) -> dict:
         return {
@@ -82,6 +83,7 @@ class SnapshotJob:
             "error": self.error,
             "path": self.path,
             "waited_for": self.waited_for,
+            "waited_records": self.waited_records,
         }
 
 
@@ -197,14 +199,21 @@ class SnapshotManager:
             job.finished_at = time.time()
 
     def _run_locked(self, job: SnapshotJob) -> None:
-        # 1. 抓住快照开始时已经开写（音频已写、索引未完成）的录音
+        # 1. 抓住快照开始时已经开写（音频已写、索引未完成）的录音。
+        #    重启后从补写日志找回的待补录音同样在这里；音频没写全的录音
+        #    在恢复时已被排除，不在 pending 中，因此不会拖住快照。
         with self.storage.lock:
-            token_ids = set(self.storage.pending_ids())
-        job.waited_for = sorted(token_ids)
+            token_ids = set(self.storage.pending_tokens())
+            entries = self.storage.pending_entries()
+        job.waited_for = sorted({e["rec_id"] for e in entries})
+        job.waited_records = entries
 
         stuck = self.storage.wait_pending(token_ids, timeout=SNAPSHOT_TIMEOUT)
         if stuck:
-            raise RuntimeError(f"等待录音补齐两卷超时: {stuck}")
+            rec_ids = sorted(
+                {e["rec_id"] for e in entries if e["token"] in set(stuck)}
+            )
+            raise RuntimeError(f"等待录音补齐两卷超时: {rec_ids or stuck}")
 
         # 2. 共同恢复点
         with self.storage.lock:
@@ -338,6 +347,8 @@ class SnapshotManager:
         rp: dict,
     ) -> dict:
         records = self.storage.read_records()[: rp["index_records"]]
+        with self.storage.lock:
+            tokens = self.storage.committed_tokens()
         manifest = {
             "snapshot_id": job.id,
             "created_at": time.time(),
@@ -358,7 +369,17 @@ class SnapshotManager:
                     "sha256": _sha256_file(dst_index),
                 },
             },
-            "records": [r.to_dict() for r in records],
+            "records": [
+                {
+                    **r.to_dict(),
+                    **(
+                        {"token": tokens[(r.rec_id, r.offset)]}
+                        if (r.rec_id, r.offset) in tokens
+                        else {}
+                    ),
+                }
+                for r in records
+            ],
         }
         with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
